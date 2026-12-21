@@ -8,7 +8,7 @@ branding:
 
 inputs:
   decision_file:
-    description: 'Path to the decisions.md file'
+    description: 'Path to a decisions file or a directory of decisions/ADRs (e.g. docs/decisions)'
     required: false
     default: '.decispher/decisions.md'
   

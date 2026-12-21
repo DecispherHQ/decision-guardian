@@ -95,6 +95,34 @@ jobs:
         #     DG_TELEMETRY: '0'
 ```
 
+### One file, many files, or your existing ADR folder
+
+`decision_file` (and the CLI path argument) accepts **either a single file or a directory**. Directories are scanned recursively for `.md` / `.markdown` files, so you can keep your decisions where they already live:
+
+```yaml
+decision_file: 'docs/decisions'   # or docs/adr, doc/adr, .decispher/ ...
+```
+
+Supported formats:
+
+- **Decision Guardian** — `<!-- DECISION-001 -->` blocks (several per file are fine).
+- **MADR** — YAML front matter (`status`, `date`, optional `files:` list) or `* Status:` bullets.
+- **Nygard** — `# 3. Title` with a `## Status` section.
+
+For MADR/Nygard files the ID is derived from the file name (`0001-use-postgres.md` → `ADR-0001`). Since those formats don't say which code a decision protects, add the files it guards, either in the front matter or in the body:
+
+```markdown
+---
+status: accepted
+date: 2024-03-01
+files:
+  - "src/db/**"
+---
+# Use PostgreSQL
+```
+
+or `**Files**:` followed by a bullet list. ADRs without file patterns are loaded but match nothing (a warning is shown).
+
 **3. Done!** — Open a PR modifying `src/db/pool.ts` → Decision Guardian comments with context from `DECISION-DB-001`.
 
 > **Note:** Decision Guardian runs entirely inside your CI. It is a self-contained
@@ -221,6 +249,16 @@ If Decision Guardian helps your team, please:
 - 🐦 **Tweet** about it 
 - 📝 **Write** a blog post
 - 💼 **Recommend** it to colleagues
+
+### Add the badge to your README
+
+Running Decision Guardian on your PRs? Let people know your decisions are enforced, not just documented:
+
+[![Decisions enforced by Decision Guardian](https://img.shields.io/badge/decisions%20enforced%20by-Decision%20Guardian-2563eb?logo=github-actions&logoColor=white)](https://decision-guardian.decispher.com)
+
+```markdown
+[![Decisions enforced by Decision Guardian](https://img.shields.io/badge/decisions%20enforced%20by-Decision%20Guardian-2563eb?logo=github-actions&logoColor=white)](https://decision-guardian.decispher.com)
+```
 
 ---
 
