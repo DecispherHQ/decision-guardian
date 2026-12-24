@@ -156,6 +156,16 @@ curl http://localhost:8787/stats
 
 **TTL:** 90 days (automatic expiration)
 
+**Repo activity key:** `repo:{repo_hash}` — one key per repo (not per repo per day). The value is the source; `first` / `last` active dates live in KV metadata, so `/stats` reads them from `list()` without extra `get()` calls. It is written only the first time a repo is seen each day. TTL 400 days, refreshed when the repo is next active. Daily `unique_repos` / `new_repos` counters are stored in the `events:{date}` aggregate.
+
+### Migrating legacy `seen:{date}:{hash}` keys
+
+Older versions wrote one `seen:` key per repo per day. After deploying, collapse them (repeat until `remaining` is `false`; add `?limit=N`, max 300, if your plan allows more subrequests per request):
+
+```bash
+curl -s -X POST -H "X-Stats-Key: $STATS_KEY" "$WORKER_URL/migrate?limit=20"
+```
+
 ## 🔐 Security & Privacy
 
 - **CORS enabled**: Accessible from web browsers

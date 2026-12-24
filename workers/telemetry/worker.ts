@@ -33,7 +33,15 @@ const REPO_HASH_PATTERN = /^[a-f0-9]{16}$/;
 
 const DAY_SECONDS = 24 * 60 * 60;
 const AGGREGATE_TTL = 90 * DAY_SECONDS;
-const SEEN_TTL = 400 * DAY_SECONDS;
+/** One `repo:{hash}` key per repo (not per repo per day); TTL is refreshed on each new active day. */
+const REPO_TTL = 400 * DAY_SECONDS;
+const DEFAULT_MIGRATE_BATCH = 20;
+const MAX_MIGRATE_BATCH = 300;
+
+interface RepoMeta {
+    first: string;
+    last: string;
+}
 
 export default {
     async fetch(request: Request, env: Env): Promise<Response> {
@@ -49,6 +57,10 @@ export default {
 
         if (url.pathname === '/stats' && request.method === 'GET') {
             return handleStats(request, env);
+        }
+
+        if (url.pathname === '/migrate' && request.method === 'POST') {
+            return handleMigrate(request, env, url);
         }
 
         return corsResponse(404, { error: 'Not found' });
@@ -105,6 +117,20 @@ async function handleCollect(request: Request, env: Env): Promise<Response> {
             aggregate.platforms[platform] = (aggregate.platforms[platform] || 0) + 1;
         }
 
+        if (body.repo_hash) {
+            // Cheap read; write only the first time we see a repo each day.
+            const repoKey = `repo:${body.repo_hash}`;
+            const { metadata } = await env.TELEMETRY_KV.getWithMetadata<RepoMeta>(repoKey);
+            if (!metadata) {
+                aggregate.unique_repos++;
+                aggregate.new_repos++;
+                await putRepo(env, repoKey, body.source, { first: today, last: today });
+            } else if (metadata.last < today) {
+                aggregate.unique_repos++;
+                await putRepo(env, repoKey, body.source, { first: metadata.first, last: today });
+            }
+        }
+
         if (body.metrics) {
             aggregate.total_files += body.metrics.files_processed || 0;
             aggregate.total_matches += body.metrics.matches_found || 0;
@@ -114,12 +140,6 @@ async function handleCollect(request: Request, env: Env): Promise<Response> {
         await env.TELEMETRY_KV.put(key, JSON.stringify(aggregate), {
             expirationTtl: AGGREGATE_TTL,
         });
-
-        if (body.repo_hash) {
-            await env.TELEMETRY_KV.put(`seen:${today}:${body.repo_hash}`, body.source, {
-                expirationTtl: SEEN_TTL,
-            });
-        }
 
         return corsResponse(200, { status: 'ok' });
     } catch (error) {
@@ -149,8 +169,8 @@ async function handleStats(request: Request, env: Env): Promise<Response> {
     const sorted = results.sort((a, b) => b.date.localeCompare(a.date));
     const last30 = sorted.slice(0, 30).map((r) => ({
         ...r,
-        unique_repos: activity.reposByDay.get(r.date)?.size ?? 0,
-        new_repos: activity.newReposByDay.get(r.date) ?? 0,
+        unique_repos: r.unique_repos ?? 0,
+        new_repos: activity.newReposByDay.get(r.date) ?? r.new_repos ?? 0,
     }));
 
     const summary = {
@@ -159,9 +179,9 @@ async function handleStats(request: Request, env: Env): Promise<Response> {
         total_files: results.reduce((s, r) => s + r.total_files, 0),
         total_matches: results.reduce((s, r) => s + r.total_matches, 0),
         counters_are_floor: true,
-        unique_repos_all_time: activity.firstSeenByRepo.size,
-        active_repos_7d: countActiveRepos(activity.reposByDay, 7),
-        active_repos_30d: countActiveRepos(activity.reposByDay, 30),
+        unique_repos_all_time: activity.totalRepos,
+        active_repos_7d: countActiveRepos(activity.lastSeen, 7),
+        active_repos_30d: countActiveRepos(activity.lastSeen, 30),
         daily: last30,
     };
 
@@ -169,58 +189,107 @@ async function handleStats(request: Request, env: Env): Promise<Response> {
 }
 
 interface RepoActivity {
-    reposByDay: Map<string, Set<string>>;
-    firstSeenByRepo: Map<string, string>;
+    totalRepos: number;
+    lastSeen: string[];
     newReposByDay: Map<string, number>;
 }
 
+/** Reads only key metadata from list(); no per-key get() calls. */
 async function readRepoActivity(env: Env): Promise<RepoActivity> {
-    const reposByDay = new Map<string, Set<string>>();
-    const firstSeenByRepo = new Map<string, string>();
+    const lastSeen: string[] = [];
+    const newReposByDay = new Map<string, number>();
+    let totalRepos = 0;
 
     let cursor: string | undefined;
     do {
-        const page = await env.TELEMETRY_KV.list({ prefix: 'seen:', cursor });
+        const page = await env.TELEMETRY_KV.list<RepoMeta>({ prefix: 'repo:', cursor });
 
         for (const key of page.keys) {
-            const [, date, hash] = key.name.split(':');
-            if (!date || !hash) continue;
-
-            let repos = reposByDay.get(date);
-            if (!repos) {
-                repos = new Set();
-                reposByDay.set(date, repos);
-            }
-            repos.add(hash);
-
-            const earliest = firstSeenByRepo.get(hash);
-            if (!earliest || date < earliest) {
-                firstSeenByRepo.set(hash, date);
-            }
+            totalRepos++;
+            const meta = key.metadata;
+            if (!meta) continue;
+            lastSeen.push(meta.last);
+            newReposByDay.set(meta.first, (newReposByDay.get(meta.first) ?? 0) + 1);
         }
 
         cursor = page.list_complete ? undefined : page.cursor;
     } while (cursor);
 
-    const newReposByDay = new Map<string, number>();
-    for (const date of firstSeenByRepo.values()) {
-        newReposByDay.set(date, (newReposByDay.get(date) ?? 0) + 1);
-    }
-
-    return { reposByDay, firstSeenByRepo, newReposByDay };
+    return { totalRepos, lastSeen, newReposByDay };
 }
 
-function countActiveRepos(reposByDay: Map<string, Set<string>>, days: number): number {
+function countActiveRepos(lastSeen: string[], days: number): number {
     const cutoff = new Date(Date.now() - days * DAY_SECONDS * 1000).toISOString().split('T')[0];
-    const active = new Set<string>();
+    return lastSeen.filter((d) => d >= cutoff).length;
+}
 
-    for (const [date, repos] of reposByDay) {
-        if (date >= cutoff) {
-            for (const repo of repos) active.add(repo);
-        }
+async function putRepo(env: Env, key: string, source: string, meta: RepoMeta): Promise<void> {
+    await env.TELEMETRY_KV.put(key, source, { expirationTtl: REPO_TTL, metadata: meta });
+}
+
+/**
+ * One-time (repeatable) migration from legacy `seen:{date}:{hash}` keys to
+ * `repo:{hash}` keys. Processes a batch per call; call until `remaining` is 0.
+ * Auth: X-Stats-Key. Optional ?limit=N (default 20, max 300).
+ */
+async function handleMigrate(request: Request, env: Env, url: URL): Promise<Response> {
+    if (request.headers.get('X-Stats-Key') !== env.STATS_SECRET) {
+        return corsResponse(401, { error: 'Unauthorized' });
     }
 
-    return active.size;
+    const requested = parseInt(url.searchParams.get('limit') ?? '', 10);
+    const limit = Math.min(
+        Number.isFinite(requested) && requested > 0 ? requested : DEFAULT_MIGRATE_BATCH,
+        MAX_MIGRATE_BATCH,
+    );
+
+    const page = await env.TELEMETRY_KV.list({ prefix: 'seen:', limit });
+
+    const byRepo = new Map<string, { first: string; last: string; source?: string }>();
+    const perDay = new Map<string, number>();
+    const migratedKeys: string[] = [];
+
+    for (const key of page.keys) {
+        const [, date, hash] = key.name.split(':');
+        migratedKeys.push(key.name);
+        if (!date || !hash || !REPO_HASH_PATTERN.test(hash)) continue;
+
+        const cur = byRepo.get(hash);
+        byRepo.set(hash, {
+            first: cur && cur.first < date ? cur.first : date,
+            last: cur && cur.last > date ? cur.last : date,
+        });
+        perDay.set(date, (perDay.get(date) ?? 0) + 1);
+    }
+
+    for (const [hash, range] of byRepo) {
+        const repoKey = `repo:${hash}`;
+        const { value, metadata } = await env.TELEMETRY_KV.getWithMetadata<RepoMeta>(repoKey);
+        await putRepo(env, repoKey, value ?? 'unknown', {
+            first: metadata && metadata.first < range.first ? metadata.first : range.first,
+            last: metadata && metadata.last > range.last ? metadata.last : range.last,
+        });
+    }
+
+    // Backfill per-day unique repo counts into aggregates that are still alive.
+    for (const [date, count] of perDay) {
+        const key = `events:${date}`;
+        const stored = (await env.TELEMETRY_KV.get(key, 'json')) as Partial<DailyAggregate> | null;
+        if (!stored) continue;
+        const aggregate = normalizeAggregate(stored, date);
+        aggregate.unique_repos += count;
+        await env.TELEMETRY_KV.put(key, JSON.stringify(aggregate), { expirationTtl: AGGREGATE_TTL });
+    }
+
+    // Delete legacy keys only after everything above succeeded.
+    for (const name of migratedKeys) {
+        await env.TELEMETRY_KV.delete(name);
+    }
+
+    return corsResponse(200, {
+        migrated: migratedKeys.length,
+        remaining: !page.list_complete,
+    });
 }
 
 interface DailyAggregate {
@@ -229,6 +298,8 @@ interface DailyAggregate {
     total_files: number;
     total_matches: number;
     total_decisions: number;
+    unique_repos: number;
+    new_repos: number;
     sources: Record<string, number>;
     versions: Record<string, number>;
     visibility: Record<string, number>;
@@ -268,6 +339,8 @@ function createEmptyAggregate(date: string): DailyAggregate {
         total_files: 0,
         total_matches: 0,
         total_decisions: 0,
+        unique_repos: 0,
+        new_repos: 0,
         sources: {},
         versions: {},
         visibility: {},
